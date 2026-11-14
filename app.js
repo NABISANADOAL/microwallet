@@ -70,8 +70,131 @@
       updateAssetUI();
     }
   }
+
+  function ensureWithdrawalReportModal(){
+    let el=document.getElementById("withdrawalReportBackdrop");
+    if(el)return el;
+    el=document.createElement("div");
+    el.id="withdrawalReportBackdrop";
+    el.className="modal-backdrop hidden";
+    el.innerHTML='<section class="modal" role="dialog" aria-modal="true" aria-labelledby="wrTitle" style="width:min(1120px,96vw);max-width:1120px;max-height:92vh;overflow:auto"><button class="close" id="wrClose" aria-label="Close">×</button><h2 id="wrTitle">User withdrawal report</h2><p class="muted" id="wrSubtitle"></p><div id="wrStatus" class="message hidden" role="status"></div><div class="table-card" style="margin:14px 0;max-height:42vh;overflow:auto"><div class="table-scroll"><table><thead><tr><th>REQUESTED</th><th>ASSET / AMOUNT</th><th>DESTINATION</th><th>STATUS</th><th>STATUS HISTORY</th><th>STAGE HISTORY</th></tr></thead><tbody id="wrRows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody></table></div></div><label class="field-label" for="wrSubject">Email subject</label><input id="wrSubject" maxlength="180" value="Your MicroWallet withdrawal report"><label class="field-label" for="wrMessage" style="margin-top:12px">Message to include in the email</label><textarea id="wrMessage" rows="4" maxlength="10000" placeholder="Write an optional message for this user…"></textarea><p class="tiny muted">The report is sent only to the email address saved in this user’s MicroWallet profile. CSV includes all withdrawal records and their available history.</p><div class="modal-actions" style="justify-content:flex-end;gap:8px;flex-wrap:wrap"><button class="secondary" id="wrCancel" type="button">Close</button><button class="secondary" id="wrDownload" type="button" disabled>Download CSV</button><button class="primary" id="wrSend" type="button" disabled>Send report email</button></div></section>';
+    document.body.appendChild(el);
+    const close=()=>el.classList.add("hidden");
+    el.querySelector("#wrClose").addEventListener("click",close);
+    el.querySelector("#wrCancel").addEventListener("click",close);
+    el.addEventListener("click",e=>{if(e.target===el)close();});
+    el.querySelector("#wrDownload").addEventListener("click",downloadUserWithdrawalCsv);
+    el.querySelector("#wrSend").addEventListener("click",sendUserWithdrawalReport);
+    return el;
+  }
+  let activeWithdrawalReport=null;
+  async function fetchAllWithdrawalRows(userId){
+    const rows=[];let offset=0;
+    while(true){
+      const {data,error}=await sb.from("withdrawal_requests")
+        .select("id,user_id,asset_code,amount,destination_address,status,requested_at,available_after,admin_note,reviewed_at,paid_at,payout_reference,setup_started_at,setup_ready_at,monitor_started_at")
+        .eq("user_id",userId).order("requested_at",{ascending:true}).range(offset,offset+999);
+      if(error)throw new Error("Could not load withdrawals: "+error.message);
+      rows.push(...(data||[]));
+      if(!data||data.length<1000)break;
+      offset+=1000;
+    }
+    return rows;
+  }
+  async function fetchWithdrawalHistory(table,columns,ids,sortColumn){
+    const rows=[];
+    for(let i=0;i<ids.length;i+=100){
+      const batch=ids.slice(i,i+100);let offset=0;
+      while(true){
+        const {data,error}=await sb.from(table).select(columns).in("withdrawal_id",batch)
+          .order(sortColumn,{ascending:true}).range(offset,offset+999);
+        if(error)throw new Error("Could not load "+table+": "+error.message);
+        rows.push(...(data||[]));
+        if(!data||data.length<1000)break;
+        offset+=1000;
+      }
+    }
+    return rows;
+  }
+  async function openUserWithdrawalReport(userId){
+    if(!isAdmin){toast("Administrator access required.");return;}
+    const user=allUsers.find(u=>u.id===userId);
+    if(!user){toast("User record not found. Refresh the user list.");return;}
+    const modal=ensureWithdrawalReportModal();
+    modal.classList.remove("hidden");
+    modal.querySelector("#wrTitle").textContent="Withdrawal report";
+    modal.querySelector("#wrSubtitle").textContent=user.email+" · Loading complete withdrawal history…";
+    modal.querySelector("#wrRows").innerHTML='<tr><td colspan="6" class="empty">Loading withdrawal records and history…</td></tr>';
+    modal.querySelector("#wrStatus").className="message hidden";
+    modal.querySelector("#wrDownload").disabled=true;
+    modal.querySelector("#wrSend").disabled=true;
+    activeWithdrawalReport=null;
+    try{
+      const withdrawals=await fetchAllWithdrawalRows(userId);
+      const ids=withdrawals.map(w=>w.id);
+      let statusRows=[],stageRows=[];
+      if(ids.length){
+        [statusRows,stageRows]=await Promise.all([
+          fetchWithdrawalHistory("withdrawal_status_history","withdrawal_id,old_status,new_status,changed_at,note,payout_reference",ids,"changed_at"),
+          fetchWithdrawalHistory("withdrawal_stage_history","withdrawal_id,stage_number,stage_name,planned_at,stage_status,created_at",ids,"created_at")
+        ]);
+      }
+      const statuses=new Map(),stages=new Map();
+      for(const h of statusRows){const a=statuses.get(h.withdrawal_id)||[];a.push(h);statuses.set(h.withdrawal_id,a);}
+      for(const h of stageRows){const a=stages.get(h.withdrawal_id)||[];a.push(h);stages.set(h.withdrawal_id,a);}
+      activeWithdrawalReport={user,withdrawals,statusRows,stageRows,statuses,stages};
+      modal.querySelector("#wrSubtitle").textContent=user.email+" · "+withdrawals.length+" withdrawal record(s)";
+      modal.querySelector("#wrRows").innerHTML=withdrawals.map(w=>{
+        const sh=(statuses.get(w.id)||[]).map(h=>esc(date(h.changed_at))+" · "+esc(h.old_status||"—")+" → "+esc(h.new_status)+(h.note?" · "+esc(h.note):"")+(h.payout_reference?" · Ref: "+esc(h.payout_reference):"")).join("<br>")||"—";
+        const gh=(stages.get(w.id)||[]).map(h=>esc(h.stage_number)+". "+esc(h.stage_name)+" · "+esc(h.stage_status)+" · "+esc(date(h.planned_at||h.created_at))).join("<br>")||"—";
+        return '<tr><td>'+esc(date(w.requested_at))+'</td><td>'+esc(tokenFmt(w.amount,w.asset_code))+'</td><td><code class="wallet-address-full">'+esc(w.destination_address)+'</code></td><td><span class="status '+esc(w.status)+'">'+esc(w.status)+'</span></td><td><small>'+sh+'</small></td><td><small>'+gh+'</small></td></tr>';
+      }).join("")||'<tr><td colspan="6" class="empty">No withdrawal records for this user.</td></tr>';
+      modal.querySelector("#wrDownload").disabled=false;
+      modal.querySelector("#wrSend").disabled=false;
+    }catch(err){
+      modal.querySelector("#wrRows").innerHTML='<tr><td colspan="6" class="empty">'+esc(err.message||err)+'</td></tr>';
+      modal.querySelector("#wrStatus").textContent="Report could not be loaded.";
+      modal.querySelector("#wrStatus").className="message error";
+    }
+  }
+  function withdrawalReportCsv(){
+    if(!activeWithdrawalReport)return "";
+    const r=activeWithdrawalReport;
+    const csvCell=v=>'"'+String(v??"").replace(/"/g,'""')+'"';
+    const statusMap=new Map(),stageMap=new Map();
+    for(const h of r.statusRows){const a=statusMap.get(h.withdrawal_id)||[];a.push([h.changed_at,h.old_status||"",h.new_status,h.note||"",h.payout_reference||""].join(" | "));statusMap.set(h.withdrawal_id,a);}
+    for(const h of r.stageRows){const a=stageMap.get(h.withdrawal_id)||[];a.push([h.created_at,h.stage_number,h.stage_name,h.stage_status,h.planned_at].join(" | "));stageMap.set(h.withdrawal_id,a);}
+    const headers=["withdrawal_id","requested_at","amount","asset_code","status","destination_address","available_after","reviewed_at","paid_at","payout_reference","admin_note","setup_started_at","setup_ready_at","monitor_started_at","status_history","stage_history"];
+    const lines=[headers,...r.withdrawals.map(w=>[w.id,w.requested_at,w.amount,w.asset_code,w.status,w.destination_address,w.available_after,w.reviewed_at,w.paid_at,w.payout_reference,w.admin_note,w.setup_started_at,w.setup_ready_at,w.monitor_started_at,(statusMap.get(w.id)||[]).join(" || "),(stageMap.get(w.id)||[]).join(" || ")])];
+    return "\uFEFF"+lines.map(row=>row.map(csvCell).join(",")).join("\r\n");
+  }
+  function downloadUserWithdrawalCsv(){
+    if(!activeWithdrawalReport)return;
+    const blob=new Blob([withdrawalReportCsv()],{type:"text/csv;charset=utf-8"});
+    const url=URL.createObjectURL(blob),a=document.createElement("a");
+    a.href=url;a.download="microwallet-withdrawals-"+activeWithdrawalReport.user.id+".csv";
+    document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
+  }
+  async function sendUserWithdrawalReport(){
+    if(!isAdmin||!activeWithdrawalReport)return;
+    const modal=ensureWithdrawalReportModal(),btn=modal.querySelector("#wrSend"),status=modal.querySelector("#wrStatus");
+    const messageText=modal.querySelector("#wrMessage").value.trim(),subject=modal.querySelector("#wrSubject").value.trim();
+    if(!subject){toast("Enter an email subject.");return;}
+    btn.disabled=true;btn.textContent="Sending…";status.className="message hidden";
+    try{
+      const {data,error}=await sb.functions.invoke("admin-withdrawal-report-email",{body:{user_id:activeWithdrawalReport.user.id,message:messageText,subject,format:"CSV"}});
+      if(error||data?.error)throw new Error(data?.error||error.message||"Email sending failed.");
+      status.textContent="Report accepted by email provider · "+data.withdrawal_count+" withdrawal(s) · "+data.recipient;
+      status.className="message success";
+      toast("Withdrawal report sent to the profile email address.");
+    }catch(err){
+      status.textContent="Email failed: "+String(err.message||err);
+      status.className="message error";
+    }finally{btn.disabled=false;btn.textContent="Send report email";}
+  }
+
   async function loadUsers(){if(!isAdmin)return;const {data,error}=await sb.from("profiles").select("id,email,status,balance,created_at").order("created_at",{ascending:false}).limit(500);if(error){toast("Unable to load users. Verify admin access and database policies.");return;}allUsers=data||[];renderUsers();}
-  function renderUsers(){const q=($("#userSearch").value||"").toLowerCase(),status=$("#statusFilter").value;const list=allUsers.filter(u=>(status==="all"||u.status===status)&&(u.email||"").toLowerCase().includes(q));$("#usersRows").innerHTML=list.map(u=>`<tr><td>${esc(u.email)}</td><td>${esc(date(u.created_at))}</td><td><span class="status ${esc(u.status)}">${esc(u.status)}</span></td><td>${esc(fmt(u.balance))}</td><td><div class="action-group">${u.status==="pending"?`<button class="small-btn" data-approve="${esc(u.id)}">Approve</button>`:""}${u.status==="approved"?`<button class="small-btn danger" data-suspend="${esc(u.id)}">Suspend</button>`:""}${u.status==="suspended"?`<button class="small-btn" data-approve="${esc(u.id)}">Reactivate</button>`:""}<button class="small-btn" data-credit="${esc(u.id)}">Adjust credit</button></div></td></tr>`).join("")||'<tr><td colspan="5" class="empty">No matching users.</td></tr>';$$("[data-approve]").forEach(b=>b.addEventListener("click",()=>changeStatus(b.dataset.approve,"approved")));$$("[data-suspend]").forEach(b=>b.addEventListener("click",()=>changeStatus(b.dataset.suspend,"suspended")));$$("[data-credit]").forEach(b=>b.addEventListener("click",()=>openCredit(b.dataset.credit)));}
+  function renderUsers(){const q=($("#userSearch").value||"").toLowerCase(),status=$("#statusFilter").value;const list=allUsers.filter(u=>(status==="all"||u.status===status)&&(u.email||"").toLowerCase().includes(q));$("#usersRows").innerHTML=list.map(u=>`<tr><td>${esc(u.email)}</td><td>${esc(date(u.created_at))}</td><td><span class="status ${esc(u.status)}">${esc(u.status)}</span></td><td>${esc(fmt(u.balance))}</td><td><div class="action-group">${u.status==="pending"?`<button class="small-btn" data-approve="${esc(u.id)}">Approve</button>`:""}${u.status==="approved"?`<button class="small-btn danger" data-suspend="${esc(u.id)}">Suspend</button>`:""}${u.status==="suspended"?`<button class="small-btn" data-approve="${esc(u.id)}">Reactivate</button>`:""}<button class="small-btn" data-credit="${esc(u.id)}">Adjust credit</button><button class="small-btn" data-user-withdrawals="${esc(u.id)}">Withdrawal report</button></div></td></tr>`).join("")||'<tr><td colspan="5" class="empty">No matching users.</td></tr>';$$("[data-approve]").forEach(b=>b.addEventListener("click",()=>changeStatus(b.dataset.approve,"approved")));$$("[data-suspend]").forEach(b=>b.addEventListener("click",()=>changeStatus(b.dataset.suspend,"suspended")));$("[data-credit]").forEach(b=>b.addEventListener("click",()=>openCredit(b.dataset.credit)));$("[data-user-withdrawals]").forEach(b=>b.addEventListener("click",()=>openUserWithdrawalReport(b.dataset.userWithdrawals)));}
   $("#userSearch").addEventListener("input",renderUsers);$("#statusFilter").addEventListener("change",renderUsers);
   async function changeStatus(id,status){if(!confirm(`${status==="approved"?"Approve/reactivate":"Suspend"} this account?`))return;const {error}=await sb.rpc("admin_set_user_status",{target_user_id:id,new_status:status});if(error){toast(error.message);return;}toast("Account status updated.");await loadUsers();}
   function openCredit(id){selectedUser=allUsers.find(u=>u.id===id);if(!selectedUser)return;$("#modalTitle").textContent="Adjust credit";$("#modalSubtitle").textContent=selectedUser.email+" Â· Current balance "+fmt(selectedUser.balance);$("#modalContent").innerHTML=`<label class="field-label" for="creditAmount">Adjustment amount (+ to add, âˆ’ to subtract)</label><input id="creditAmount" type="number" step="0.01" min="-100000000" max="100000000" placeholder="e.g. 25.00" required><label class="field-label" for="creditReason">Reason (required)</label><textarea id="creditReason" rows="3" maxlength="300" placeholder="Explain why this adjustment is being made" required></textarea>`;$("#modalBackdrop").classList.remove("hidden");}
